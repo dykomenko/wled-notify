@@ -55,7 +55,7 @@ PIXELS = range(3)
 
 
 def load_config():
-    global HOST, SEGMENT, PIXELS
+    global HOST, SEGMENT, PIXELS, discord_all
     if not settings.exists():
         settings.write_text(
             json.dumps(dict(host="wled.local", segment="", first_led=0), indent=2)
@@ -67,6 +67,7 @@ def load_config():
     cfg = json.loads(settings.read_text(encoding="utf-8-sig"))
     HOST = cfg["host"].strip()
     SEGMENT = cfg.get("segment", "")
+    discord_all = cfg.get("discord_include_channels", False) is True
     start = cfg["first_led"]
     if not re.fullmatch(r"[A-Za-z0-9.-]+", HOST) or type(start) != int or start < 0:
         raise ValueError("Check host and first_led")
@@ -127,10 +128,131 @@ def set_count(count):
     enqueue("sync")
 
 
+import subprocess
+
+discord_hold = threading.Event()
+discord_all = False
+held_pattern = None
+
+# Discord supplies this accessible description on its Windows taskbar button.
+# Keep one UI Automation client alive. stdin closes when the tray app exits.
+_BADGE_SCRIPT = r"""
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName UIAutomationClient
+$a=[Windows.Automation.AutomationElement]
+$scope=[Windows.Automation.TreeScope]
+$task=[Windows.Automation.PropertyCondition]::new($a::ClassNameProperty,'Shell_TrayWnd')
+$discord=[Windows.Automation.PropertyCondition]::new($a::AutomationIdProperty,'Appid: com.squirrel.Discord.Discord')
+while ($null -ne [Console]::ReadLine()) {
+    $result='missing'
+    try {
+        $bar=$a::RootElement.FindFirst($scope::Children,$task)
+        $button=$bar.FindFirst($scope::Descendants,$discord)
+        if ($null -ne $button) {
+            $text=$button.Current.HelpText
+            if ($text -match '^(No Notifications|Unread messages|[0-9]+ notifications?)$') {
+                $result=$text
+            }
+        }
+    } catch {}
+    [Console]::WriteLine($result)
+}
+"""
+
+
+def read_badge(text, include_channels):
+    # The number is the icon index. "0 notifications" denotes badge 1.
+    text = text.strip().lower()
+    if text == "no notifications":
+        return False
+    if text == "unread messages":
+        return include_channels
+    if re.fullmatch(r"[0-9]+ notifications?", text):
+        return True
+    return None
+
+
+def set_discord(active):
+    if active == discord_hold.is_set():
+        return
+    if active:
+        discord_hold.set()
+    else:
+        discord_hold.clear()
+    enqueue("sync")
+
+
+def watch_discord():
+    exe = (
+        Path(os.environ["SystemRoot"])
+        / "System32"
+        / "WindowsPowerShell"
+        / "v1.0"
+        / "powershell.exe"
+    )
+    while not closing.is_set():
+        child = None
+        try:
+            child = subprocess.Popen(
+                [str(exe), "-NoProfile", "-NonInteractive", "-Command", _BADGE_SCRIPT],
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            attached = False
+            while not closing.is_set():
+                child.stdin.write("poll\n")
+                child.stdin.flush()
+                line = child.stdout.readline()
+                if not line:
+                    break
+                active = read_badge(line, discord_all)
+                if active is not None and not attached:
+                    attached = True
+                    logging.info("Discord badge attached")
+                if not paused.is_set() and not closing.is_set():
+                    if active is not None:
+                        set_discord(active)
+                    elif discord_hold.is_set() and not any(
+                        p.info["name"] == "Discord.exe"
+                        for p in psutil.process_iter(["name"])
+                    ):
+                        set_discord(False)
+                closing.wait(2)
+        except Exception:
+            logging.warning("Discord badge unavailable")
+        finally:
+            if child is not None and child.poll() is None:
+                child.terminate()
+        closing.wait(30)
+
+
+def pattern():
+    return hold.is_set(), discord_hold.is_set()
+
+
+def persistent_colors(base, flags):
+    telegram, discord = flags
+    if not telegram and not discord:
+        return base
+    return [
+        tint(
+            c,
+            "discord"
+            if discord and (not telegram or i == len(base) - 1)
+            else "telegram",
+        )
+        for i, c in enumerate(base)
+    ]
+
+
 async def signal(app):
-    global held_base
+    global held_base, held_pattern
     owned = marker.exists()
-    if app == "sync" and not owned and not hold.is_set():
+    if app == "sync" and not owned and not any(pattern()):
         return "idle"
     async with connect(f"ws://{HOST}/ws", open_timeout=4, close_timeout=0.5) as w:
         data = json.loads(await asyncio.wait_for(w.recv(), 2))
@@ -177,8 +299,9 @@ async def signal(app):
             base = held_base
         if (
             owned
-            and hold.is_set()
-            and app in ("sync", "telegram")
+            and any(pattern())
+            and held_pattern == pattern()
+            and app == "sync"
             and base == held_base
         ):
             return "holding"
@@ -229,19 +352,24 @@ async def signal(app):
                 break
             await asyncio.sleep(max(0, began + step * 0.65 / 16 - time.monotonic()))
 
-    telegram_colors = [tint(c, "telegram") for c in base]
     if not owned:
         marker.write_text(str(zone["id"]))
     try:
-        if app != "sync" and not (app == "telegram" and hold.is_set()):
+        if (
+            app != "sync"
+            and not (app == "telegram" and hold.is_set())
+            and not (app == "discord" and discord_hold.is_set())
+        ):
             active = [tint(c, app.removeprefix("test-")) for c in base]
             await fade(active)
             await asyncio.sleep(0.85)
     finally:
         for attempt in range(4):
             try:
-                if hold.is_set():
-                    await fade(telegram_colors)
+                flags = pattern()
+                if any(flags):
+                    await fade(persistent_colors(base, flags))
+                    held_pattern = flags
                     held_base = base
                 else:
                     await fade(base)
@@ -256,7 +384,7 @@ async def signal(app):
                     raise
                 await asyncio.sleep(0.5 * (attempt + 1))
     if app == "sync":
-        return "latched" if hold.is_set() else "released"
+        return "latched" if any(pattern()) else "released"
     return "sent"
 
 
@@ -288,7 +416,9 @@ def toasts():
     def callback(reason, ctx, event):
         try:
             if reason == evt.EvtSubscribeActionDeliver:
-                enqueue(identify(evt.EvtRender(event, evt.EvtRenderEventXml)))
+                app = identify(evt.EvtRender(event, evt.EvtRenderEventXml))
+                if app == "telegram":
+                    enqueue(app)
             else:
                 logging.warning("event subscription interrupted")
         except Exception:
@@ -337,6 +467,7 @@ def listen():
         else:
             paused.set()
             hold.clear()
+            discord_hold.clear()
             enqueue("sync")
         icon.update_menu()
 
@@ -363,7 +494,9 @@ def listen():
             enabled=lambda item: not paused.is_set(),
         ),
         pystray.MenuItem(
-            "Тест Discord", test("discord"), enabled=lambda item: not paused.is_set()
+            "Тест Discord",
+            test("test-discord"),
+            enabled=lambda item: not paused.is_set(),
         ),
         pystray.MenuItem("Пауза", toggle, checked=lambda item: paused.is_set()),
         pystray.Menu.SEPARATOR,
@@ -389,6 +522,7 @@ def listen():
                 app = "sync"
             if closing.is_set():
                 hold.clear()
+                discord_hold.clear()
                 try:
                     asyncio.run(signal("sync"))
                 finally:
@@ -409,6 +543,7 @@ def listen():
                 logging.exception("WLED")
 
     threading.Thread(target=worker, daemon=True).start()
+    threading.Thread(target=watch_discord, daemon=True).start()
     # Telegram's native Qt notification windows. Reject menus, shadows and tooltips.
     previous = None
     counters = {}

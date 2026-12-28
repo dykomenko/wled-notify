@@ -5,6 +5,25 @@ import wled_notify as app
 
 
 class NotificationTests(unittest.TestCase):
+    def test_discord_badge(self):
+        for text in ("0 notifications", "1 notification", "9 notifications"):
+            self.assertTrue(app.read_badge(text, False))
+        self.assertFalse(app.read_badge("Unread messages", False))
+        self.assertFalse(app.read_badge("No Notifications", False))
+        self.assertIsNone(app.read_badge("missing", False))
+
+    def test_combined(self):
+        base = [[240, 205, 130]] * 3
+        tg = app.tint(base[0], "telegram")
+        dc = app.tint(base[0], "discord")
+        for flags, expected in [
+            ((False, False), base),
+            ((True, False), [tg] * 3),
+            ((False, True), [dc] * 3),
+            ((True, True), [tg, tg, dc]),
+        ]:
+            self.assertEqual(app.persistent_colors(base, flags), expected)
+
     def test_title(self):
         self.assertEqual(app.unread("Telegram (12)"), 12)
         self.assertEqual(app.unread("Telegram (4) - chat"), 0)

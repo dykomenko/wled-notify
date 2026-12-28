@@ -1,0 +1,5 @@
+websockets>=14.2,<16
+pystray>=0.19.4,<0.20
+Pillow>=9.5
+pywin32>=306
+psutil>=5.9

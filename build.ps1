@@ -1,0 +1,1 @@
+python -m PyInstaller --clean --noconfirm --onefile --windowed --name WLED-Notify --icon assets/icon.ico --add-data "assets/icon.png;assets" --hidden-import pystray._win32 --exclude-module tkinter --exclude-module numpy --exclude-module matplotlib --exclude-module PyQt5 --exclude-module PySide6 wled_notify.py

@@ -1,0 +1,10 @@
+*
+!.gitignore
+!README.md
+!wled_notify.py
+!test_notify.py
+!build.ps1
+!requirements.txt
+!assets/
+!assets/icon.ico
+!assets/icon.png

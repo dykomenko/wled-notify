@@ -1,4 +1,5 @@
 import unittest
+import colorsys
 from unittest.mock import patch
 import wled_notify as app
 
@@ -22,11 +23,23 @@ class NotificationTests(unittest.TestCase):
         )
         self.assertIsNone(app.identify(xml.format("Other")))
 
-    def test_colors(self):
-        for label, channel in [("telegram", 1), ("discord", 0)]:
-            c = app.tint([200, 150, 100], label)
-            self.assertGreater(c[2], c[channel])
-            self.assertGreater(c[channel], c[1 - channel])
+    def test_rotation(self):
+        for rgb in ([200, 150, 100], [255, 0, 0], [0, 140, 200], [90, 40, 120]):
+            hue = colorsys.rgb_to_hsv(*rgb)[0]
+            for label, degrees in (("telegram", 180), ("discord", 255)):
+                c = app.tint(rgb, label)
+                self.assertEqual(max(c), max(rgb))
+                shift = (colorsys.rgb_to_hsv(*c)[0] - hue) % 1
+                self.assertAlmostEqual(shift * 360, degrees, delta=1)
+
+    def test_neutral(self):
+        for v in (0, 64, 255):
+            tg, dc = (app.tint([v] * 3, name) for name in ("telegram", "discord"))
+            self.assertNotEqual(tg, dc)
+            self.assertGreater(tg[1], tg[0])
+            self.assertGreater(dc[0], dc[1])
+            self.assertEqual(max(tg), v or 76)
+            self.assertEqual(max(dc), v or 76)
 
 
 if __name__ == "__main__":

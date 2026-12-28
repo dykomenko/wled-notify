@@ -1,6 +1,7 @@
 """Local WLED notifications. Uses application IDs, window geometry and unread counters."""
 
 import asyncio
+import colorsys
 import json
 import logging
 import logging.handlers
@@ -88,23 +89,21 @@ def command(payload):
 
 
 def tint(base, app):
-    # Match the configured 2.2 gamma power budget of each pixel.
-    energy = sum((v / 255) ** 2.2 for v in base)
-    if energy < 0.15:
-        return COLORS[app]
-    if energy > 2.65:
-        energy = 2.65
-    blue = min(1.0, energy / 1.48)
-    green = min(1.0, energy - blue)
-    red = max(0.0, energy - blue - green)
-    channels = {
-        "telegram": (red, green, blue),
-        "discord": (green, red, blue),
-        "grafana": (blue, green, red),
-    }[app]
-    return [round(255 * v ** (1 / 2.2)) for v in channels]
+    """Rotate each pixel independently, preserving its HSV value."""
+    hue, saturation, value = colorsys.rgb_to_hsv(*(c / 255 for c in base))
+    if saturation < 0.1 or value == 0:
+        hue, saturation, _ = colorsys.rgb_to_hsv(*(c / 255 for c in COLORS[app]))
+        # Black has no visible complement. Keep its indicator dim.
+        if value == 0:
+            value = 0.3
+    else:
+        degrees = {"telegram": 180, "discord": 255, "grafana": 105}[app]
+        hue = (hue + degrees / 360) % 1
+        saturation = max(saturation, 0.60)
+    return [round(255 * c) for c in colorsys.hsv_to_rgb(hue, saturation, value)]
 
 
+held_base = None
 hold = threading.Event()
 marker = folder / "telegram-hold"
 
@@ -120,10 +119,11 @@ def set_count(count):
 
 
 async def signal(app):
+    global held_base
     owned = marker.exists()
     if app == "sync" and not owned and not hold.is_set():
         return "idle"
-    async with connect(f"ws://{HOST}/ws", open_timeout=2, close_timeout=0.5) as w:
+    async with connect(f"ws://{HOST}/ws", open_timeout=4, close_timeout=0.5) as w:
         data = json.loads(await asyncio.wait_for(w.recv(), 2))
         info = data["info"]
         state = data["state"]
@@ -167,9 +167,18 @@ async def signal(app):
                 )
                 marker.unlink(missing_ok=True)
             return "released"
-        if owned and hold.is_set() and app in ("sync", "telegram"):
-            return "holding"
         base = [zone["col"][0][:3]] * 2
+        if not owned:
+            held_base = None
+        elif zone["fx"] and held_base is not None:
+            base = held_base
+        if (
+            owned
+            and hold.is_set()
+            and app in ("sync", "telegram")
+            and base == held_base
+        ):
+            return "holding"
         if zone["fx"] and not owned:
             await w.send('{"lv":true}')
             for _ in range(6):
@@ -199,17 +208,18 @@ async def signal(app):
             }
         )
 
-    blue = [tint(c, "telegram") for c in base]
+    telegram_colors = [tint(c, "telegram") for c in base]
     if not owned:
         marker.write_text(str(zone["id"]))
     if hold.is_set() and app in ("sync", "telegram"):
-        await asyncio.to_thread(write, blue)
+        await asyncio.to_thread(write, telegram_colors)
+        held_base = base
         return "latched"
     if app == "sync":
         marker.unlink(missing_ok=True)
         return "idle"
     active = [tint(c, app.removeprefix("test-")) for c in base]
-    pause = blue if hold.is_set() else base
+    pause = telegram_colors if hold.is_set() and app != "test-telegram" else base
     try:
         for cols, seconds in [(active, 0.38), (pause, 0.23), (active, 0.48)]:
             await asyncio.to_thread(write, cols)
@@ -218,7 +228,7 @@ async def signal(app):
         for attempt in range(4):
             try:
                 if hold.is_set():
-                    await asyncio.to_thread(write, blue)
+                    await asyncio.to_thread(write, telegram_colors)
                 else:
                     await asyncio.to_thread(
                         command, {"tt": 0, "seg": [{"id": zone["id"], "frz": False}]}

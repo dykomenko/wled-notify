@@ -13,7 +13,7 @@ class NotificationTests(unittest.TestCase):
         with patch.object(app, "enqueue") as send:
             for n in (0, 1, 2, 4, 1, 0):
                 app.set_count(n)
-                self.assertEqual(app.hold.is_set(), n >= 2)
+                self.assertEqual(app.hold.is_set(), n >= 1)
             self.assertEqual(send.call_count, 2)
 
     def test_event(self):

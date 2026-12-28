@@ -118,9 +118,9 @@ marker = folder / "telegram-hold"
 
 
 def set_count(count):
-    if (count > 1) == hold.is_set():
+    if (count > 0) == hold.is_set():
         return
-    if count > 1:
+    if count > 0:
         hold.set()
     else:
         hold.clear()

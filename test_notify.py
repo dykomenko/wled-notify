@@ -28,9 +28,20 @@ class NotificationTests(unittest.TestCase):
             hue = colorsys.rgb_to_hsv(*rgb)[0]
             for label, degrees in (("telegram", 180), ("discord", 255)):
                 c = app.tint(rgb, label)
-                self.assertEqual(max(c), max(rgb))
+                self.assertEqual(max(c), 255)
                 shift = (colorsys.rgb_to_hsv(*c)[0] - hue) % 1
                 self.assertAlmostEqual(shift * 360, degrees, delta=1)
+
+    def test_fade(self):
+        start = [[255, 0, 0], [0, 255, 0], [50, 60, 70]]
+        end = [app.tint(rgb, "telegram") for rgb in start]
+        frames = [app.blend(start, end, i / 16) for i in range(17)]
+        self.assertEqual(frames[0], start)
+        self.assertEqual(frames[-1], end)
+        for i in range(3):
+            for channel in range(3):
+                values = [frame[i][channel] for frame in frames]
+                self.assertIn(values, [sorted(values), sorted(values, reverse=True)])
 
     def test_neutral(self):
         for v in (0, 64, 255):
@@ -38,8 +49,8 @@ class NotificationTests(unittest.TestCase):
             self.assertNotEqual(tg, dc)
             self.assertGreater(tg[1], tg[0])
             self.assertGreater(dc[0], dc[1])
-            self.assertEqual(max(tg), v or 76)
-            self.assertEqual(max(dc), v or 76)
+            self.assertEqual(max(tg), 255)
+            self.assertEqual(max(dc), 255)
 
 
 if __name__ == "__main__":

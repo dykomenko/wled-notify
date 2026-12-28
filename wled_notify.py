@@ -51,7 +51,7 @@ closing = threading.Event()
 finished = threading.Event()
 HOST = ""
 SEGMENT = ""
-PIXELS = range(2)
+PIXELS = range(3)
 
 
 def load_config():
@@ -70,7 +70,7 @@ def load_config():
     start = cfg["first_led"]
     if not re.fullmatch(r"[A-Za-z0-9.-]+", HOST) or type(start) != int or start < 0:
         raise ValueError("Check host and first_led")
-    PIXELS = range(start, start + 2)
+    PIXELS = range(start, start + 3)
     return True
 
 
@@ -89,18 +89,27 @@ def command(payload):
 
 
 def tint(base, app):
-    """Rotate each pixel independently, preserving its HSV value."""
+    """Rotate each pixel independently, at full HSV value."""
     hue, saturation, value = colorsys.rgb_to_hsv(*(c / 255 for c in base))
     if saturation < 0.1 or value == 0:
         hue, saturation, _ = colorsys.rgb_to_hsv(*(c / 255 for c in COLORS[app]))
-        # Black has no visible complement. Keep its indicator dim.
-        if value == 0:
-            value = 0.3
     else:
         degrees = {"telegram": 180, "discord": 255, "grafana": 105}[app]
         hue = (hue + degrees / 360) % 1
         saturation = max(saturation, 0.60)
-    return [round(255 * c) for c in colorsys.hsv_to_rgb(hue, saturation, value)]
+    return [round(255 * c) for c in colorsys.hsv_to_rgb(hue, saturation, 1.0)]
+
+
+def blend(start, end, t):
+    """Smoothstep in linear light to avoid a dip between complementary colors."""
+    a = t * t * (3 - 2 * t)
+    return [
+        [
+            round(((1 - a) * u**2.2 + a * v**2.2) ** (1 / 2.2))
+            for u, v in zip(left, right)
+        ]
+        for left, right in zip(start, end)
+    ]
 
 
 held_base = None
@@ -160,14 +169,8 @@ async def signal(app):
         if owned and not zone["frz"]:
             marker.unlink(missing_ok=True)
             owned = False
-        if app == "sync" and not hold.is_set():
-            if owned:
-                await asyncio.to_thread(
-                    command, {"tt": 0, "seg": [{"id": zone["id"], "frz": False}]}
-                )
-                marker.unlink(missing_ok=True)
-            return "released"
-        base = [zone["col"][0][:3]] * 2
+        base = [zone["col"][0][:3]] * len(PIXELS)
+        current = base
         if not owned:
             held_base = None
         elif zone["fx"] and held_base is not None:
@@ -179,7 +182,7 @@ async def signal(app):
             and base == held_base
         ):
             return "holding"
-        if zone["fx"] and not owned:
+        if owned or zone["fx"]:
             await w.send('{"lv":true}')
             for _ in range(6):
                 packet = await asyncio.wait_for(w.recv(), 1.5)
@@ -191,7 +194,9 @@ async def signal(app):
                 or len(packet) != 2 + 3 * info["leds"]["count"]
             ):
                 raise ValueError("unexpected frame")
-            base = [list(packet[2 + i * 3 : 5 + i * 3]) for i in PIXELS]
+            current = [list(packet[2 + i * 3 : 5 + i * 3]) for i in PIXELS]
+            if not owned:
+                base = current
     idx = PIXELS.start - zone["start"]
 
     def write(colors):
@@ -202,43 +207,56 @@ async def signal(app):
                     {
                         "id": zone["id"],
                         "frz": True,
-                        "i": [idx, colors[0], idx + 1, colors[1]],
+                        "i": [idx, *colors],
                     }
                 ],
             }
         )
 
+    async def fade(target):
+        nonlocal current
+        if current == target:
+            return
+        start = current
+        began = time.monotonic()
+        for step in range(1, 17):
+            t = min(1.0, max(step / 16, (time.monotonic() - began) / 0.65))
+            frame = blend(start, target, t)
+            if frame != current:
+                await asyncio.to_thread(write, frame)
+                current = frame
+            if t >= 1:
+                break
+            await asyncio.sleep(max(0, began + step * 0.65 / 16 - time.monotonic()))
+
     telegram_colors = [tint(c, "telegram") for c in base]
     if not owned:
         marker.write_text(str(zone["id"]))
-    if hold.is_set() and app in ("sync", "telegram"):
-        await asyncio.to_thread(write, telegram_colors)
-        held_base = base
-        return "latched"
-    if app == "sync":
-        marker.unlink(missing_ok=True)
-        return "idle"
-    active = [tint(c, app.removeprefix("test-")) for c in base]
-    pause = telegram_colors if hold.is_set() and app != "test-telegram" else base
     try:
-        for cols, seconds in [(active, 0.38), (pause, 0.23), (active, 0.48)]:
-            await asyncio.to_thread(write, cols)
-            await asyncio.sleep(seconds)
+        if app != "sync" and not (app == "telegram" and hold.is_set()):
+            active = [tint(c, app.removeprefix("test-")) for c in base]
+            await fade(active)
+            await asyncio.sleep(0.85)
     finally:
         for attempt in range(4):
             try:
                 if hold.is_set():
-                    await asyncio.to_thread(write, telegram_colors)
+                    await fade(telegram_colors)
+                    held_base = base
                 else:
+                    await fade(base)
                     await asyncio.to_thread(
                         command, {"tt": 0, "seg": [{"id": zone["id"], "frz": False}]}
                     )
+                    held_base = None
                     marker.unlink(missing_ok=True)
                 break
             except Exception:
                 if attempt == 3:
                     raise
                 await asyncio.sleep(0.5 * (attempt + 1))
+    if app == "sync":
+        return "latched" if hold.is_set() else "released"
     return "sent"
 
 

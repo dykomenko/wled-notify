@@ -24,6 +24,18 @@ class NotificationTests(unittest.TestCase):
         ]:
             self.assertEqual(app.persistent_colors(base, flags), expected)
 
+    def test_dark_frame(self):
+        with patch.object(app, "PIXELS", range(6, 9)):
+            for flags in [(True, False), (False, True), (True, True), (False, False)]:
+                colors = app.persistent_colors([[0, 0, 0]] * 3, flags)
+                frame = app.make_packet(16, colors)
+                self.assertEqual(frame[:2], bytes([2, 3]))
+                self.assertEqual(frame[2:20], bytes(18))
+                self.assertEqual(frame[20:29], bytes(sum(colors, [])))
+                self.assertEqual(frame[29:], bytes(21))
+            with self.assertRaises(ValueError):
+                app.make_packet(7, colors)
+
     def test_title(self):
         self.assertEqual(app.unread("Telegram (12)"), 12)
         self.assertEqual(app.unread("Telegram (4) - chat"), 0)

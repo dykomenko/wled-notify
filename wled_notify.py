@@ -8,6 +8,7 @@ import logging.handlers
 import os
 import queue
 import re
+import socket
 import sys
 import threading
 import time
@@ -249,143 +250,251 @@ def persistent_colors(base, flags):
     ]
 
 
-async def signal(app):
-    global held_base, held_pattern
-    owned = marker.exists()
-    if app == "sync" and not owned and not any(pattern()):
-        return "idle"
-    async with connect(f"ws://{HOST}/ws", open_timeout=4, close_timeout=0.5) as w:
-        data = json.loads(await asyncio.wait_for(w.recv(), 2))
-        info = data["info"]
-        state = data["state"]
-        if (
-            info.get("live")
-            or not state["on"]
-            or state["lor"]
-            or info["leds"]["count"] < PIXELS.stop
+dark_frame = None
+
+
+def make_packet(count, colors, timeout=3):
+    if not PIXELS.stop <= count <= 490:
+        raise ValueError("Unsupported UDP pixel count")
+    frame = bytearray(2 + 3 * count)
+    frame[:2] = bytes([2, timeout])
+    for i, c in zip(PIXELS, colors):
+        frame[2 + 3 * i : 5 + 3 * i] = bytes(c)
+    return frame
+
+
+def read_state():
+    with HTTP.open("http://" + HOST + "/json", timeout=2) as response:
+        return json.load(response)
+
+
+async def dark_signal(app, data, owned):
+    global dark_frame, held_base
+    state, info = data["state"], data["info"]
+    count = info["leds"]["count"]
+    zone = next(
+        (
+            z
+            for z in state["seg"]
+            if (not SEGMENT or z.get("n") == SEGMENT)
+            and z["start"] <= PIXELS.start
+            and z["stop"] >= PIXELS.stop
+        ),
+        None,
+    )
+    if not zone:
+        return "skipped (zone unavailable)"
+    if state["lor"]:
+        return "skipped (realtime override)"
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.connect((HOST, 21324))
+        if info.get("live") and (
+            dark_frame is None
+            or info.get("lm") != "UDP"
+            or info.get("lip") != sock.getsockname()[0]
         ):
-            return "skipped (off, busy or layout changed)"
-        zone = next(
-            (
-                s
-                for s in state["seg"]
-                if (not SEGMENT or s.get("n") == SEGMENT)
-                and s["on"]
-                and s["start"] <= PIXELS.start
-                and s["stop"] >= PIXELS.stop
-            ),
-            None,
-        )
-        if zone and owned and marker.read_text() != str(zone["id"]):
-            return "skipped (zone changed)"
-        if (
-            not zone
-            or (zone["frz"] and not owned)
-            or zone["rev"]
-            or zone["mi"]
-            or zone["grp"] != 1
-            or zone["spc"]
-            or zone["of"]
-        ):
-            return "skipped (zone unavailable)"
-        if owned and not zone["frz"]:
+            dark_frame = None
+            return "skipped (external stream)"
+        if state["on"]:
+            if info.get("live"):
+                sock.send(make_packet(count, dark_frame, 1))
+                await asyncio.sleep(1.1)
+            dark_frame = None
+            return None
+        if owned:
+            if zone["frz"] and marker.read_text() == str(zone["id"]):
+                await asyncio.to_thread(
+                    command, {"tt": 0, "seg": [{"id": zone["id"], "frz": False}]}
+                )
             marker.unlink(missing_ok=True)
-            owned = False
-        base = [zone["col"][0][:3]] * len(PIXELS)
-        current = base
-        if not owned:
             held_base = None
-        elif zone["fx"] and held_base is not None:
-            base = held_base
-        if (
-            owned
-            and any(pattern())
-            and held_pattern == pattern()
-            and app == "sync"
-            and base == held_base
-        ):
-            return "holding"
-        if owned or zone["fx"]:
+        black = [[0, 0, 0] for _ in PIXELS]
+
+        async def fade(target):
+            global dark_frame
+            start = dark_frame or black
+            if start != target:
+                for step in range(1, 17):
+                    frame = blend(start, target, step / 16)
+                    sock.send(make_packet(count, frame))
+                    dark_frame = frame
+                    await asyncio.sleep(0.04)
+            sock.send(make_packet(count, target))
+            dark_frame = target
+
+        if app != "sync":
+            await fade([list(COLORS[app.removeprefix("test-")]) for _ in PIXELS])
+            await asyncio.sleep(0.85)
+        flags = pattern()
+        if any(flags):
+            was_holding = dark_frame is not None
+            await fade(persistent_colors(black, flags))
+            return "holding" if was_holding and app == "sync" else "dark indicator"
+        if dark_frame is not None:
+            await fade(black)
+            sock.send(make_packet(count, black, 1))
+            await asyncio.sleep(1.1)
+            dark_frame = None
+        return "dark released"
+
+
+last_pixels = None
+
+
+async def signal(app):
+    global held_base, held_pattern, last_pixels
+    owned = marker.exists()
+    if app == "sync" and not owned and not any(pattern()) and dark_frame is None:
+        return "idle"
+    data = await asyncio.to_thread(read_state)
+    if dark_frame is not None or not data["state"]["on"]:
+        result = await dark_signal(app, data, owned)
+        if result is not None:
+            return result
+        data = await asyncio.to_thread(read_state)
+    if not data["state"]["on"]:
+        return "skipped (power changed)"
+    info = data["info"]
+    state = data["state"]
+    if info.get("live") or state["lor"]:
+        return "skipped (external stream or override)"
+    if info["leds"]["count"] < PIXELS.stop:
+        return "skipped (strip too short)"
+    zone = next(
+        (
+            s
+            for s in state["seg"]
+            if (not SEGMENT or s.get("n") == SEGMENT)
+            and s["on"]
+            and s["start"] <= PIXELS.start
+            and s["stop"] >= PIXELS.stop
+        ),
+        None,
+    )
+    if zone and owned and marker.read_text() != str(zone["id"]):
+        return "skipped (zone changed)"
+    if (
+        not zone
+        or (zone["frz"] and not owned)
+        or zone["rev"]
+        or zone["mi"]
+        or zone["grp"] != 1
+        or zone["spc"]
+        or zone["of"]
+    ):
+        return "skipped (zone unavailable)"
+    if owned and not zone["frz"]:
+        marker.unlink(missing_ok=True)
+        owned = False
+    base = [zone["col"][0][:3]] * len(PIXELS)
+    current = base
+    if not owned:
+        held_base = None
+        last_pixels = None
+    elif zone["fx"] and held_base is not None:
+        base = held_base
+    if (
+        owned
+        and any(pattern())
+        and held_pattern == pattern()
+        and app == "sync"
+        and base == held_base
+    ):
+        return "holding"
+    if owned and last_pixels is not None:
+        current = last_pixels
+    elif zone["fx"] and not owned:
+        async with connect(f"ws://{HOST}/ws", open_timeout=3, close_timeout=0.5) as w:
+            await asyncio.wait_for(w.recv(), 2)
             await w.send('{"lv":true}')
             for _ in range(6):
                 packet = await asyncio.wait_for(w.recv(), 1.5)
                 if isinstance(packet, bytes):
                     break
             if (
-                not isinstance(packet, bytes)
-                or packet[:2] != bytes([76, 1])
-                or len(packet) != 2 + 3 * info["leds"]["count"]
+                isinstance(packet, bytes)
+                and len(packet) == 2 + 3 * info["leds"]["count"]
             ):
-                raise ValueError("unexpected frame")
-            current = [list(packet[2 + i * 3 : 5 + i * 3]) for i in PIXELS]
-            if not owned:
-                base = current
+                current = base = [list(packet[2 + i * 3 : 5 + i * 3]) for i in PIXELS]
     idx = PIXELS.start - zone["start"]
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.connect((HOST, 21324))
 
-    def write(colors):
-        command(
-            {
+        def write(colors):
+            global last_pixels
+            payload = {
                 "tt": 0,
-                "seg": [
-                    {
-                        "id": zone["id"],
-                        "frz": True,
-                        "i": [idx, *colors],
-                    }
-                ],
+                "seg": [{"id": zone["id"], "frz": True, "i": [idx, *colors]}],
             }
-        )
+            sock.send(json.dumps(payload, separators=(",", ":")).encode())
+            last_pixels = colors
 
-    async def fade(target):
-        nonlocal current
-        if current == target:
-            return
-        start = current
-        began = time.monotonic()
-        for step in range(1, 17):
-            t = min(1.0, max(step / 16, (time.monotonic() - began) / 0.65))
-            frame = blend(start, target, t)
-            if frame != current:
-                await asyncio.to_thread(write, frame)
-                current = frame
-            if t >= 1:
-                break
-            await asyncio.sleep(max(0, began + step * 0.65 / 16 - time.monotonic()))
+        async def fade(target):
+            nonlocal current
+            if current == target:
+                return
+            start = current
+            began = time.monotonic()
+            for step in range(1, 17):
+                t = min(1.0, max(step / 16, (time.monotonic() - began) / 0.65))
+                frame = blend(start, target, t)
+                if frame != current:
+                    write(frame)
+                    current = frame
+                if t >= 1:
+                    break
+                await asyncio.sleep(max(0, began + step * 0.65 / 16 - time.monotonic()))
+            write(target)
 
-    if not owned:
-        marker.write_text(str(zone["id"]))
-    try:
-        if (
-            app != "sync"
-            and not (app == "telegram" and hold.is_set())
-            and not (app == "discord" and discord_hold.is_set())
-        ):
-            active = [tint(c, app.removeprefix("test-")) for c in base]
-            await fade(active)
-            await asyncio.sleep(0.85)
-    finally:
-        for attempt in range(4):
-            try:
-                flags = pattern()
-                if any(flags):
-                    await fade(persistent_colors(base, flags))
-                    held_pattern = flags
-                    held_base = base
-                else:
-                    await fade(base)
-                    await asyncio.to_thread(
-                        command, {"tt": 0, "seg": [{"id": zone["id"], "frz": False}]}
-                    )
-                    held_base = None
-                    marker.unlink(missing_ok=True)
-                break
-            except Exception:
-                if attempt == 3:
-                    raise
-                await asyncio.sleep(0.5 * (attempt + 1))
-    if app == "sync":
-        return "latched" if any(pattern()) else "released"
-    return "sent"
+        if not owned:
+            marker.write_text(str(zone["id"]))
+        try:
+            if (
+                app != "sync"
+                and not (app == "telegram" and hold.is_set())
+                and not (app == "discord" and discord_hold.is_set())
+            ):
+                active = [tint(c, app.removeprefix("test-")) for c in base]
+                await fade(active)
+                await asyncio.sleep(0.85)
+        finally:
+            for attempt in range(2):
+                try:
+                    flags = pattern()
+                    if any(flags):
+                        await fade(persistent_colors(base, flags))
+                        await asyncio.to_thread(
+                            command,
+                            {
+                                "tt": 0,
+                                "seg": [
+                                    {
+                                        "id": zone["id"],
+                                        "frz": True,
+                                        "i": [idx, *current],
+                                    }
+                                ],
+                            },
+                        )
+                        held_pattern = flags
+                        held_base = base
+                    else:
+                        await fade(base)
+                        await asyncio.to_thread(
+                            command,
+                            {"tt": 0, "seg": [{"id": zone["id"], "frz": False}]},
+                        )
+                        last_pixels = None
+                        held_base = None
+                        marker.unlink(missing_ok=True)
+                    break
+                except Exception:
+                    if attempt == 1:
+                        raise
+                    await asyncio.sleep(0.5 * (attempt + 1))
+        if app == "sync":
+            return "latched" if any(pattern()) else "released"
+        return "sent"
 
 
 def identify(xml):
@@ -517,7 +626,7 @@ def listen():
     def worker():
         while True:
             try:
-                stamp, app = q.get(timeout=15)
+                stamp, app = q.get(timeout=1 if dark_frame is not None else 5)
             except queue.Empty:
                 app = "sync"
             if closing.is_set():
@@ -531,16 +640,25 @@ def listen():
             if paused.is_set() and app != "sync":
                 continue
             if app != "sync" and (
-                time.monotonic() - stamp > 4 or stamp - last.get(app, -10) < 3
+                time.monotonic() - stamp > 10
+                or stamp - last.get(app, -10) < (0.8 if app.startswith("test-") else 3)
             ):
                 continue
             last[app] = time.monotonic()
             try:
-                result = asyncio.run(signal(app))
+                try:
+                    result = asyncio.run(signal(app))
+                except (TimeoutError, OSError, ConnectionError):
+                    time.sleep(0.45)
+                    result = asyncio.run(signal(app))
+                if result.startswith("skipped") and app.startswith("test-"):
+                    icon.notify(result, "WLED Notify")
                 if result not in ("idle", "holding"):
                     logging.info("%s %s", app, result)
             except Exception:
                 logging.exception("WLED")
+                if app.startswith("test-"):
+                    icon.notify("Нет подтверждения от WLED", "WLED Notify")
 
     threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=watch_discord, daemon=True).start()

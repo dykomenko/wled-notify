@@ -55,6 +55,117 @@ SEGMENT = ""
 PIXELS = range(3)
 
 
+DEFAULTS = {"brightness": 100, "dark_brightness": 100, "fade_ms": 1200, "dwell_ms": 850}
+options = DEFAULTS.copy()
+LIMITS = {
+    "brightness": (1, 100),
+    "dark_brightness": (1, 100),
+    "fade_ms": (250, 3000),
+    "dwell_ms": (100, 3000),
+}
+
+
+def read_options(cfg):
+    values = DEFAULTS.copy()
+    for key, (low, high) in LIMITS.items():
+        val = cfg.get(key, values[key])
+        if type(val) is not int or not low <= val <= high:
+            raise ValueError(f"{key}: {low}–{high}")
+        values[key] = val
+    return values
+
+
+def save_options(changes):
+    cfg = json.loads(settings.read_text(encoding="utf-8-sig"))
+    cfg.update(changes)
+    values = read_options(cfg)
+    tmp = settings.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf8")
+    tmp.replace(settings)
+    options.update(values)
+    enqueue("sync")
+
+
+def tuning_menu():
+    def apply(changes):
+        def choose(icon, item):
+            try:
+                save_options(changes)
+            except Exception:
+                logging.exception("Cannot save settings")
+                icon.notify("Не удалось сохранить настройки", "WLED Notify")
+            icon.update_menu()
+
+        return choose
+
+    def group(key, label, values):
+        def fmt(v):
+            if key.endswith("_ms"):
+                return (f"{v / 1000:g} с").replace(".", ",")
+            return f"{v} %"
+
+        def item(value):
+            return pystray.MenuItem(
+                fmt(value),
+                apply({key: value}),
+                checked=lambda _: options[key] == value,
+                radio=True,
+            )
+
+        return pystray.MenuItem(
+            lambda _: f"{label}   ·   {fmt(options[key])}",
+            pystray.Menu(*(item(v) for v in values)),
+        )
+
+    levels = (1, 5, 10, 15, 20, 25, 30, 40, 50, 60, 70, 80, 90, 100)
+    return pystray.Menu(
+        group("brightness", "Яркость на фоне", levels),
+        group("dark_brightness", "Яркость в темноте", levels),
+        pystray.Menu.SEPARATOR,
+        group(
+            "fade_ms",
+            "Плавный переход",
+            (300, 500, 650, 800, 1000, 1200, 1500, 2000, 2500, 3000),
+        ),
+        group("dwell_ms", "Пауза на пике", (250, 500, 850, 1000, 1500, 2000, 3000)),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Сбросить эти настройки", apply(DEFAULTS)),
+    )
+
+
+async def animate(start, target, write):
+    if start == target:
+        return
+    duration = options["fade_ms"] / 1000
+    began = time.monotonic()
+    previous = start
+    while True:
+        elapsed = time.monotonic() - began
+        t = min(1.0, elapsed / duration)
+        frame = target if t >= 1 else blend(start, target, t)
+        if frame != previous:
+            write(frame)
+            previous = frame
+        if t >= 1:
+            return
+        deadline = began + min(duration, (int(elapsed * 40) + 1) / 40)
+        await asyncio.sleep(max(0, deadline - time.monotonic()))
+
+
+async def release_zone(zone_id):
+    # Allow queued UDP frames to drain before the final HTTP unfreeze.
+    await asyncio.sleep(0.15)
+    for _ in range(3):
+        await asyncio.to_thread(
+            command, {"tt": 0, "seg": [{"id": zone_id, "frz": False}]}
+        )
+        await asyncio.sleep(0.2)
+        state = (await asyncio.to_thread(read_state))["state"]
+        if not any(z["id"] == zone_id and z["frz"] for z in state["seg"]):
+            return
+    raise RuntimeError("Segment still frozen")
+
+
 def load_config():
     global HOST, SEGMENT, PIXELS, discord_all
     if not settings.exists():
@@ -66,6 +177,7 @@ def load_config():
         subprocess.Popen(["notepad.exe", str(settings)])
         return False
     cfg = json.loads(settings.read_text(encoding="utf-8-sig"))
+    options.update(read_options(cfg))
     HOST = cfg["host"].strip()
     SEGMENT = cfg.get("segment", "")
     discord_all = cfg.get("discord_include_channels", False) is True
@@ -90,8 +202,8 @@ def command(payload):
             raise RuntimeError("WLED rejected command")
 
 
-def tint(base, app):
-    """Rotate each pixel independently, at full HSV value."""
+def tint(base, app, dark=False):
+    """Rotate each pixel independently, at the selected HSV value."""
     hue, saturation, value = colorsys.rgb_to_hsv(*(c / 255 for c in base))
     if saturation < 0.1 or value == 0:
         hue, saturation, _ = colorsys.rgb_to_hsv(*(c / 255 for c in COLORS[app]))
@@ -99,12 +211,17 @@ def tint(base, app):
         degrees = {"telegram": 180, "discord": 255, "grafana": 105}[app]
         hue = (hue + degrees / 360) % 1
         saturation = max(saturation, 0.60)
-    return [round(255 * c) for c in colorsys.hsv_to_rgb(hue, saturation, 1.0)]
+    return [
+        round(255 * c)
+        for c in colorsys.hsv_to_rgb(
+            hue, saturation, options["dark_brightness" if dark else "brightness"] / 100
+        )
+    ]
 
 
 def blend(start, end, t):
     """Smoothstep in linear light to avoid a dip between complementary colors."""
-    a = t * t * (3 - 2 * t)
+    a = t**3 * (10 + t * (-15 + 6 * t))
     return [
         [
             round(((1 - a) * u**2.2 + a * v**2.2) ** (1 / 2.2))
@@ -235,7 +352,7 @@ def pattern():
     return hold.is_set(), discord_hold.is_set()
 
 
-def persistent_colors(base, flags):
+def persistent_colors(base, flags, dark=False):
     telegram, discord = flags
     if not telegram and not discord:
         return base
@@ -245,6 +362,7 @@ def persistent_colors(base, flags):
             "discord"
             if discord and (not telegram or i == len(base) - 1)
             else "telegram",
+            dark=dark,
         )
         for i, c in enumerate(base)
     ]
@@ -313,22 +431,28 @@ async def dark_signal(app, data, owned):
         async def fade(target):
             global dark_frame
             start = dark_frame or black
-            if start != target:
-                for step in range(1, 17):
-                    frame = blend(start, target, step / 16)
-                    sock.send(make_packet(count, frame))
-                    dark_frame = frame
-                    await asyncio.sleep(0.04)
+
+            def send_dark(frame):
+                global dark_frame
+                sock.send(make_packet(count, frame))
+                dark_frame = frame
+
+            await animate(start, target, send_dark)
             sock.send(make_packet(count, target))
             dark_frame = target
 
         if app != "sync":
-            await fade([list(COLORS[app.removeprefix("test-")]) for _ in PIXELS])
-            await asyncio.sleep(0.85)
+            await fade([tint(c, app.removeprefix("test-"), dark=True) for c in black])
+            remaining = options["dwell_ms"] / 1000
+            while remaining > 0:
+                await asyncio.sleep(min(1, remaining))
+                remaining -= 1
+                if remaining > 0:
+                    sock.send(make_packet(count, dark_frame))
         flags = pattern()
         if any(flags):
             was_holding = dark_frame is not None
-            await fade(persistent_colors(black, flags))
+            await fade(persistent_colors(black, flags, dark=True))
             return "holding" if was_holding and app == "sync" else "dark indicator"
         if dark_frame is not None:
             await fade(black)
@@ -398,6 +522,7 @@ async def signal(app):
         and any(pattern())
         and held_pattern == pattern()
         and app == "sync"
+        and last_pixels == persistent_colors(base, pattern())
         and base == held_base
     ):
         return "holding"
@@ -433,18 +558,8 @@ async def signal(app):
             nonlocal current
             if current == target:
                 return
-            start = current
-            began = time.monotonic()
-            for step in range(1, 17):
-                t = min(1.0, max(step / 16, (time.monotonic() - began) / 0.65))
-                frame = blend(start, target, t)
-                if frame != current:
-                    write(frame)
-                    current = frame
-                if t >= 1:
-                    break
-                await asyncio.sleep(max(0, began + step * 0.65 / 16 - time.monotonic()))
-            write(target)
+            await animate(current, target, write)
+            current = target
 
         if not owned:
             marker.write_text(str(zone["id"]))
@@ -456,7 +571,7 @@ async def signal(app):
             ):
                 active = [tint(c, app.removeprefix("test-")) for c in base]
                 await fade(active)
-                await asyncio.sleep(0.85)
+                await asyncio.sleep(options["dwell_ms"] / 1000)
         finally:
             for attempt in range(2):
                 try:
@@ -480,10 +595,7 @@ async def signal(app):
                         held_base = base
                     else:
                         await fade(base)
-                        await asyncio.to_thread(
-                            command,
-                            {"tt": 0, "seg": [{"id": zone["id"], "frz": False}]},
-                        )
+                        await release_zone(zone["id"])
                         last_pixels = None
                         held_base = None
                         marker.unlink(missing_ok=True)
@@ -567,7 +679,7 @@ def listen():
     def stop(icon):
         closing.set()
         enqueue("quit")
-        finished.wait(4)
+        finished.wait(12)
         icon.stop()
 
     def toggle(icon, item):
@@ -607,6 +719,7 @@ def listen():
             test("test-discord"),
             enabled=lambda item: not paused.is_set(),
         ),
+        pystray.MenuItem("Настройки уведомлений", tuning_menu()),
         pystray.MenuItem("Пауза", toggle, checked=lambda item: paused.is_set()),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Настройки · JSON", open_settings),
@@ -668,7 +781,7 @@ def listen():
     missing = 0
     while True:
         if closing.is_set():
-            finished.wait(5)
+            finished.wait(13)
             return
         visible = set()
         current = {}

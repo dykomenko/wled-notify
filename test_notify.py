@@ -36,6 +36,40 @@ class NotificationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 app.make_packet(7, colors)
 
+    def test_independent_brightness(self):
+        with patch.dict(app.options, brightness=40, dark_brightness=20):
+            for label in ("telegram", "discord"):
+                self.assertEqual(max(app.tint([180, 30, 40], label)), 102)
+                self.assertEqual(max(app.tint([0, 0, 0], label, dark=True)), 51)
+            self.assertEqual(
+                max(app.persistent_colors([[0, 0, 0]] * 3, (True, True), dark=True)[2]),
+                51,
+            )
+
+    def test_menu_persistence(self):
+        import json, tempfile
+        from pathlib import Path
+        from unittest.mock import Mock
+
+        with (
+            tempfile.TemporaryDirectory() as d,
+            patch.dict(app.options),
+            patch.object(app, "enqueue"),
+        ):
+            path = Path(d) / "settings.json"
+            path.write_text('{"host":"wled.local","first_led":4}')
+            with patch.object(app, "settings", path):
+                group = app.tuning_menu().items[0]
+                item = next(i for i in group.submenu.items if i.text == "40 %")
+                item(Mock())
+                self.assertTrue(item.checked)
+                cfg = json.loads(path.read_text())
+                self.assertEqual(
+                    cfg, dict(host="wled.local", first_led=4, brightness=40)
+                )
+                self.assertEqual(app.read_options(cfg)["brightness"], 40)
+                self.assertRaises(ValueError, app.save_options, {"brightness": 101})
+
     def test_title(self):
         self.assertEqual(app.unread("Telegram (12)"), 12)
         self.assertEqual(app.unread("Telegram (4) - chat"), 0)

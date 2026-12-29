@@ -55,9 +55,16 @@ SEGMENT = ""
 PIXELS = range(3)
 
 
-DEFAULTS = {"brightness": 100, "dark_brightness": 100, "fade_ms": 1200, "dwell_ms": 850}
+DEFAULTS = {
+    "led_count": 3,
+    "brightness": 100,
+    "dark_brightness": 100,
+    "fade_ms": 1200,
+    "dwell_ms": 850,
+}
 options = DEFAULTS.copy()
 LIMITS = {
+    "led_count": (1, 20),
     "brightness": (1, 100),
     "dark_brightness": (1, 100),
     "fade_ms": (250, 3000),
@@ -90,6 +97,13 @@ def tuning_menu():
     def apply(changes):
         def choose(icon, item):
             try:
+                if "led_count" in changes:
+                    available = capacity(read_state()["state"]["seg"])
+                    if changes["led_count"] > available:
+                        icon.notify(
+                            f"В сегменте доступно диодов: {available}", "WLED Notify"
+                        )
+                        return
                 save_options(changes)
             except Exception:
                 logging.exception("Cannot save settings")
@@ -100,6 +114,8 @@ def tuning_menu():
 
     def group(key, label, values):
         def fmt(v):
+            if key == "led_count":
+                return str(v)
             if key.endswith("_ms"):
                 return (f"{v / 1000:g} с").replace(".", ",")
             return f"{v} %"
@@ -121,6 +137,7 @@ def tuning_menu():
     return pystray.Menu(
         group("brightness", "Яркость на фоне", levels),
         group("dark_brightness", "Яркость в темноте", levels),
+        group("led_count", "Количество диодов", range(1, 21)),
         pystray.Menu.SEPARATOR,
         group(
             "fade_ms",
@@ -184,7 +201,7 @@ def load_config():
     start = cfg["first_led"]
     if not re.fullmatch(r"[A-Za-z0-9.-]+", HOST) or type(start) != int or start < 0:
         raise ValueError("Check host and first_led")
-    PIXELS = range(start, start + 3)
+    PIXELS = range(start, start + options["led_count"])
     return True
 
 
@@ -352,6 +369,19 @@ def pattern():
     return hold.is_set(), discord_hold.is_set()
 
 
+def capacity(zones):
+    for z in zones:
+        if (not SEGMENT or z.get("n") == SEGMENT) and z["start"] <= PIXELS.start < z[
+            "stop"
+        ]:
+            return min(20, z["stop"] - PIXELS.start)
+    return 0
+
+
+def resize_colors(previous, background):
+    return previous[: len(background)] + background[len(previous) :]
+
+
 def persistent_colors(base, flags, dark=False):
     telegram, discord = flags
     if not telegram and not discord:
@@ -360,7 +390,7 @@ def persistent_colors(base, flags, dark=False):
         tint(
             c,
             "discord"
-            if discord and (not telegram or i == len(base) - 1)
+            if discord and (not telegram or i >= (len(base) + 1) // 2)
             else "telegram",
             dark=dark,
         )
@@ -430,7 +460,7 @@ async def dark_signal(app, data, owned):
 
         async def fade(target):
             global dark_frame
-            start = dark_frame or black
+            start = resize_colors(dark_frame or [], black)
 
             def send_dark(frame):
                 global dark_frame
@@ -466,7 +496,8 @@ last_pixels = None
 
 
 async def signal(app):
-    global held_base, held_pattern, last_pixels
+    global held_base, held_pattern, last_pixels, PIXELS
+    PIXELS = range(PIXELS.start, PIXELS.start + options["led_count"])
     owned = marker.exists()
     if app == "sync" and not owned and not any(pattern()) and dark_frame is None:
         return "idle"
@@ -516,7 +547,7 @@ async def signal(app):
         held_base = None
         last_pixels = None
     elif zone["fx"] and held_base is not None:
-        base = held_base
+        base = resize_colors(held_base, base)
     if (
         owned
         and any(pattern())
@@ -527,7 +558,7 @@ async def signal(app):
     ):
         return "holding"
     if owned and last_pixels is not None:
-        current = last_pixels
+        current = resize_colors(last_pixels, base)
     elif zone["fx"] and not owned:
         async with connect(f"ws://{HOST}/ws", open_timeout=3, close_timeout=0.5) as w:
             await asyncio.wait_for(w.recv(), 2)
@@ -542,6 +573,13 @@ async def signal(app):
             ):
                 current = base = [list(packet[2 + i * 3 : 5 + i * 3]) for i in PIXELS]
     idx = PIXELS.start - zone["start"]
+    # Fade surplus pixels back to their own background on a live size change.
+    surplus = []
+    if owned and last_pixels and len(last_pixels) > len(base):
+        extra = min(len(last_pixels) - len(base), zone["stop"] - PIXELS.stop)
+        surplus = (held_base or [])[len(base) : len(base) + extra]
+        surplus += [zone["col"][0][:3]] * (extra - len(surplus))
+        current = current + last_pixels[len(base) : len(base) + extra]
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.connect((HOST, 21324))
 
@@ -556,6 +594,7 @@ async def signal(app):
 
         async def fade(target):
             nonlocal current
+            target = target + surplus
             if current == target:
                 return
             await animate(current, target, write)
@@ -591,6 +630,7 @@ async def signal(app):
                                 ],
                             },
                         )
+                        last_pixels = current[: len(base)]
                         held_pattern = flags
                         held_base = base
                     else:

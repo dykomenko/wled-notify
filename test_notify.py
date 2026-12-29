@@ -70,6 +70,37 @@ class NotificationTests(unittest.TestCase):
                 self.assertEqual(app.read_options(cfg)["brightness"], 40)
                 self.assertRaises(ValueError, app.save_options, {"brightness": 101})
 
+    def test_sizes(self):
+        for size in range(1, 21):
+            base = [[220, 100, 10]] * size
+            colors = app.persistent_colors(base, (True, True))
+            self.assertEqual(len(colors), size)
+            self.assertEqual(
+                colors.count(app.tint(base[0], "telegram")), (size + 1) // 2
+            )
+            self.assertEqual(app.resize_colors(colors, base[:1]), colors[:1])
+            self.assertEqual(app.resize_colors(colors[:1], base), colors[:1] + base[1:])
+        for size in (0, 21, True):
+            self.assertRaises(ValueError, app.read_options, {"led_count": size})
+
+    def test_count_menu(self):
+        from unittest.mock import Mock
+
+        zones = [dict(start=3, stop=11, n="test")]
+        with (
+            patch.object(app, "PIXELS", range(5, 8)),
+            patch.object(app, "SEGMENT", "test"),
+            patch.object(app, "read_state", return_value={"state": {"seg": zones}}),
+            patch.object(app, "save_options") as save,
+        ):
+            group = app.tuning_menu().items[2].submenu
+            marker = Mock()
+            group.items[5](marker)
+            save.assert_called_once_with({"led_count": 6})
+            group.items[6](marker)
+            marker.notify.assert_called_once()
+            self.assertEqual(save.call_count, 1)
+
     def test_title(self):
         self.assertEqual(app.unread("Telegram (12)"), 12)
         self.assertEqual(app.unread("Telegram (4) - chat"), 0)
